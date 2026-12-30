@@ -1,0 +1,162 @@
+
+trigger: none
+
+pool:
+  name: Reyansh
+
+stages:
+
+# =====================================
+# STAGE 1: BUILD
+# =====================================
+
+- stage: Build
+  displayName: Build Stage
+
+  jobs:
+  - job: Build
+    displayName: Build Nextop Application
+
+    steps:
+
+    # 1. Install Dependencies
+    - task: Npm@1
+      displayName: NPM Install
+      inputs:
+        command: install
+        workingDir: '$(Build.SourcesDirectory)'
+
+    # 2. Build Application
+    - task: Npm@1
+      displayName: Build Application
+      inputs:
+        command: custom
+        workingDir: '$(Build.SourcesDirectory)'
+        customCommand: 'run build'
+
+    # 3. Verify Build
+    - task: PowerShell@2
+      displayName: Verify Build Output
+      inputs:
+        targetType: inline
+        script: |
+          if (!(Test-Path "$(Build.SourcesDirectory)/dist/index.html")) {
+            throw "Build failed: dist/index.html not found"
+          }
+
+          Write-Host "Build successful"
+          Get-ChildItem "$(Build.SourcesDirectory)/dist"
+
+    # 4. Publish Artifact
+    - task: PublishBuildArtifacts@1
+      displayName: Publish Nextop Artifact
+      inputs:
+        PathtoPublish: '$(Build.SourcesDirectory)/dist'
+        ArtifactName: 'Nextop_frontend_artifact'
+        publishLocation: Container
+
+
+# =====================================
+# STAGE 2: DEPLOY
+# =====================================
+
+- stage: Deploy
+  displayName: Deploy Stage
+
+  dependsOn: Build
+  condition: succeeded()
+
+  jobs:
+  - job: Deploy
+    displayName: Deploy Nextop on Nginx VM
+
+    steps:
+
+    # 1. Download Artifact
+    - task: DownloadBuildArtifacts@1
+      displayName: Download Build Artifact
+      inputs:
+        buildType: current
+        downloadType: single
+        artifactName: Nextop_frontend_artifact
+        downloadPath: '$(System.ArtifactsDirectory)'
+
+    # 2. Copy Artifact to VM
+    - task: CopyFilesOverSSH@0
+      displayName: Copy Artifact to Nginx VM
+      inputs:
+        sshEndpoint: 'nextops_SVC'
+        sourceFolder: '$(System.ArtifactsDirectory)/Nextop_frontend_artifact'
+        contents: '**'
+        targetFolder: '/home/azureuser/nextop-dist'
+        cleanTargetFolder: true
+        overwrite: true
+        readyTimeout: '20000'
+
+    # 3. Deploy Application
+    - task: SSH@0
+      displayName: Deploy Nextop Application
+      inputs:
+        sshEndpoint: 'nextops_SVC'
+        runOptions: inline
+        readyTimeout: '20000'
+        inline: |
+          set -e
+
+          echo "===== 1. CHECK USER ====="
+          whoami
+
+          echo "===== 2. CHECK ARTIFACT ====="
+          ls -la /home/azureuser/nextop-dist/
+
+          echo "===== 3. VERIFY INDEX.HTML ====="
+          test -f /home/azureuser/nextop-dist/index.html
+          echo "Artifact verification successful"
+
+          echo "===== 4. BACKUP CURRENT APPLICATION ====="
+          sudo mkdir -p /var/www/nextop-backup
+
+          if [ -f /var/www/html/index.html ]; then
+            sudo find /var/www/nextop-backup -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+            sudo cp -a /var/www/html/. /var/www/nextop-backup/
+            echo "Previous application backup completed"
+          else
+            echo "No previous application found"
+          fi
+
+          echo "===== 5. DEPLOY NEW APPLICATION ====="
+          sudo find /var/www/html -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          sudo cp -a /home/azureuser/nextop-dist/. /var/www/html/
+          echo "Application files copied successfully"
+
+          echo "===== 6. SET PERMISSIONS ====="
+          sudo chown -R www-data:www-data /var/www/html
+          sudo chmod -R 755 /var/www/html
+          echo "Permissions updated"
+
+          echo "===== 7. CHECK NGINX CONFIGURATION ====="
+
+          if sudo nginx -t >/tmp/nginx-test.log 2>&1; then
+            echo "Nginx configuration test successful"
+          else
+            echo "Nginx configuration test failed"
+            cat /tmp/nginx-test.log
+            exit 1
+          fi
+
+          echo "===== 8. RELOAD NGINX ====="
+          sudo systemctl reload nginx
+          echo "Nginx reloaded successfully"
+
+          echo "===== 9. VERIFY APPLICATION ====="
+          if curl -fsS http://localhost/ -o /dev/null; then
+            echo "Application HTTP check successful"
+          else
+            echo "Application HTTP check failed"
+            exit 1
+          fi
+
+          echo ""
+          echo "======================================"
+          echo " NEXTOP DEPLOYMENT SUCCESSFUL"
+          echo "======================================"
